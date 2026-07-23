@@ -1,7 +1,7 @@
 import torch
 import numpy as np
 import functorch
-from torchrl.data import UnboundedContinuousTensorSpec, CompositeSpec
+from torchrl.data import BoundedTensorSpec, UnboundedContinuousTensorSpec, CompositeSpec
 from tensordict.tensordict import TensorDict, TensorDictBase
 import matplotlib
 matplotlib.use('agg')
@@ -41,6 +41,15 @@ from .draw_circle import Float3, _COLOR_ACCENT, _carb_float3_add, draw_court_cir
 import time
 import collections
 from omni_drones.learning import TP_net
+from .selfplay import (
+    action_to_direction,
+    belief_target,
+    build_evader_observation,
+    configure_extensions,
+    evader_invalid,
+    selfplay_done,
+    zero_sum_team_rewards,
+)
 import math
 
 
@@ -235,6 +244,7 @@ class HideAndSeek(IsaacEnv):
 
     """
     def __init__(self, cfg, headless):
+        configure_extensions(self, cfg)
         super().__init__(cfg, headless)
         self.drone.initialize()
 
@@ -262,6 +272,8 @@ class HideAndSeek(IsaacEnv):
         self.collision_radius = self.cfg.task.collision_radius
         self.init_poses = self.drone.get_world_poses(clone=True)
         self.v_prey = self.cfg.task.v_drone * self.cfg.task.v_prey
+        if self._evader_speed_cfg is not None:
+            self.v_prey = float(self._evader_speed_cfg)
         self.catch_reward_coef = self.cfg.task.catch_reward_coef
         self.detect_reward_coef = self.cfg.task.detect_reward_coef
         self.collision_coef = self.cfg.task.collision_coef
@@ -315,9 +327,10 @@ class HideAndSeek(IsaacEnv):
 
         # TP net
         # t, target pos masked, target vel masked, drone_pos
-        if self.use_obstacles:
+        self.TP = None
+        if self.use_TP_net and self.use_obstacles:
             self.TP = TP_net(input_dim = 1 + 3 + 3 + 3 * self.max_agents + 3 * self.num_cylinders, output_dim = 3 * self.future_predcition_step, future_predcition_step = self.future_predcition_step, window_step=self.window_step).to(self.device)
-        else:
+        elif self.use_TP_net:
             self.TP = TP_net(input_dim = 1 + 3 + 3 + 3 * self.max_agents, output_dim = 3 * self.future_predcition_step, future_predcition_step = self.future_predcition_step, window_step=self.window_step).to(self.device)
         self.history_step = self.cfg.task.history_step
         self.history_data = collections.deque(maxlen=self.history_step)
@@ -325,6 +338,7 @@ class HideAndSeek(IsaacEnv):
 
         # for deployment
         self.prev_actions = torch.zeros(self.num_envs, self.num_agents, 4, device=self.device)
+        self._last_evader_action = torch.zeros(self.num_envs, 1, 3, device=self.device)
 
     def _set_specs(self):        
         drone_state_dim = self.drone.state_spec.shape.numel()
@@ -356,6 +370,20 @@ class HideAndSeek(IsaacEnv):
                 "state_drones": UnboundedContinuousTensorSpec((self.drone.n, 3 + self.time_encoding_dim + 13)),
                 "cylinders": UnboundedContinuousTensorSpec((self.obs_max_cylinder, 5)), # pos + radius + height
             }).to(self.device)
+
+        if self._belief_enabled:
+            observation_spec["belief_particles"] = UnboundedContinuousTensorSpec(
+                (self._belief_num_particles, self._belief_token_dim)
+            ).to(self.device)
+            observation_spec["belief_summary"] = UnboundedContinuousTensorSpec(
+                (1, self._belief_token_dim)
+            ).to(self.device)
+            state_spec["belief_particles"] = UnboundedContinuousTensorSpec(
+                (self.drone.n * self._belief_num_particles, self._belief_token_dim)
+            ).to(self.device)
+            state_spec["belief_summary"] = UnboundedContinuousTensorSpec(
+                (self.drone.n, self._belief_token_dim)
+            ).to(self.device)
         
         # TP network
         if self.use_obstacles:
@@ -372,23 +400,37 @@ class HideAndSeek(IsaacEnv):
                 "TP_groundtruth": UnboundedContinuousTensorSpec((1, 3)),
                 "TP_done": UnboundedContinuousTensorSpec((1, 3)),
             }).to(self.device)
-        self.observation_spec = CompositeSpec({
-            "agents": CompositeSpec({
-                "observation": observation_spec.expand(self.drone.n),
-                "state": state_spec,
-                "TP": TP_spec
-            })
-        }).expand(self.num_envs).to(self.device)
-        self.action_spec = CompositeSpec({
+        agents_observation = {
+            "observation": observation_spec.expand(self.drone.n),
+            "state": state_spec,
+        }
+        if self.use_TP_net:
+            agents_observation["TP"] = TP_spec
+        observation_specs = {"agents": CompositeSpec(agents_observation)}
+        action_specs = {
             "agents": CompositeSpec({
                 "action": torch.stack([self.drone.action_spec]*self.drone.n, dim=0),
             })
-        }).expand(self.num_envs).to(self.device)
-        self.reward_spec = CompositeSpec({
+        }
+        reward_specs = {
             "agents": CompositeSpec({
-                "reward": UnboundedContinuousTensorSpec((self.drone.n, 1)),                
+                "reward": UnboundedContinuousTensorSpec((self.drone.n, 1)),
             })
-        }).expand(self.num_envs).to(self.device)
+        }
+        if self._learned_evader:
+            observation_specs["evader"] = CompositeSpec({
+                "observation": UnboundedContinuousTensorSpec((1, self._evader_obs_dim)),
+                "state": UnboundedContinuousTensorSpec((1, self._evader_obs_dim)),
+            })
+            action_specs["evader"] = CompositeSpec({
+                "action": BoundedTensorSpec(-1.0, 1.0, (1, self._evader_action_dim)),
+            })
+            reward_specs["evader"] = CompositeSpec({
+                "reward": UnboundedContinuousTensorSpec((1, 1)),
+            })
+        self.observation_spec = CompositeSpec(observation_specs).expand(self.num_envs).to(self.device)
+        self.action_spec = CompositeSpec(action_specs).expand(self.num_envs).to(self.device)
+        self.reward_spec = CompositeSpec(reward_specs).expand(self.num_envs).to(self.device)
 
         self.agent_spec["drone"] = AgentSpec(
             "drone", self.drone.n,
@@ -397,6 +439,14 @@ class HideAndSeek(IsaacEnv):
             reward_key=("agents", "reward"),
             state_key=("agents", "state"),
         )
+        if self._learned_evader:
+            self.agent_spec["evader"] = AgentSpec(
+                "evader", 1,
+                observation_key=("evader", "observation"),
+                action_key=("evader", "action"),
+                reward_key=("evader", "reward"),
+                state_key=("evader", "state"),
+            )
 
         # stats and infos
         stats_spec = CompositeSpec({
@@ -428,7 +478,18 @@ class HideAndSeek(IsaacEnv):
         info_spec = CompositeSpec({
             "drone_state": UnboundedContinuousTensorSpec((self.drone.n, 13), device=self.device),
             "prev_action": torch.stack([self.drone.action_spec] * self.drone.n, 0).to(self.device),
-        }).expand(self.num_envs).to(self.device)
+        })
+        if self._belief_enabled:
+            info_spec["belief_target"] = UnboundedContinuousTensorSpec(
+                (self.drone.n, self._belief_target_dim), device=self.device
+            )
+            info_spec["belief_visible"] = UnboundedContinuousTensorSpec(
+                (self.drone.n, 1), device=self.device
+            )
+            info_spec["evader_action"] = UnboundedContinuousTensorSpec(
+                (1, 3), device=self.device
+            )
+        info_spec = info_spec.expand(self.num_envs).to(self.device)
         self.observation_spec["stats"] = stats_spec
         self.observation_spec["info"] = info_spec
         self.stats = stats_spec.zero()
@@ -453,7 +514,7 @@ class HideAndSeek(IsaacEnv):
         self.use_fixed_num = (self.fixed_num is not None)
         self.invalid_z = -20.0 # for invalid cylinders_z, far enough
         self.boundary = self.arena_size - 0.1
-        self.use_TP_net = self.cfg.algo.use_TP_net
+        self.use_TP_net = self._use_tp_net_cfg and not self._belief_enabled
         
         # set all_cylinders under the ground
         all_cylinders_x = torch.arange(self.num_cylinders) * 2 * self.cylinder_size
@@ -743,6 +804,7 @@ class HideAndSeek(IsaacEnv):
         self.drone.set_velocities(drone_init_velocities, env_ids)
 
         self.target.set_world_poses(positions=target_pos + self.envs_positions[env_ids].unsqueeze(1), env_indices=env_ids)
+        self._last_evader_action[env_ids] = 0.0
         
         # set cylinders
         if self.use_random_cylinder:
@@ -776,11 +838,15 @@ class HideAndSeek(IsaacEnv):
         self.effort = self.drone.apply_action(actions)
         
         target_vel = self.target.get_velocities()
-        forces_target = self._get_dummy_policy_prey()
-        
-        # fixed velocity
-        target_vel[...,:3] = self.v_prey * forces_target / (torch.norm(forces_target, dim=1).unsqueeze(1) + 1e-5)
-        # target_vel[...,:3] = self.v_prey * forces_target / (torch.norm(forces_target, dim=-1).unsqueeze(1) + 1e-5)
+        if self._learned_evader and self._rollout_evader_policy != "apf":
+            direction = action_to_direction(self, tensordict[("evader", "action")])
+        else:
+            forces_target = self._get_dummy_policy_prey()
+            direction = forces_target / (torch.norm(forces_target, dim=1).unsqueeze(1) + 1e-5)
+
+        target_vel[...,:3] = self.v_prey * direction
+        intent_direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-5)
+        self._last_evader_action.copy_(intent_direction)
         
         self.target.set_velocities(target_vel.type(torch.float32), self.env_ids)
      
@@ -930,35 +996,63 @@ class HideAndSeek(IsaacEnv):
             )   # [num_envs, drone.n, drone_state_dim]
         state["cylinders"] = self.k_nearest_cylinders_masked
 
+        if self._belief_enabled:
+            # The original centralized state contains the true target position.
+            # Belief experiments keep even a state-based critic on deployable,
+            # occlusion-masked inputs.
+            state["state_drones"] = obs["state_self"].squeeze(2)
+            obs["belief_particles"] = torch.zeros(
+                self.num_envs,
+                self.num_agents,
+                self._belief_num_particles,
+                self._belief_token_dim,
+                device=self.device,
+            )
+            obs["belief_summary"] = torch.zeros(
+                self.num_envs, self.num_agents, 1, self._belief_token_dim,
+                device=self.device,
+            )
+            state["belief_particles"] = obs["belief_particles"].reshape(
+                self.num_envs, self.num_agents * self._belief_num_particles,
+                self._belief_token_dim,
+            )
+            state["belief_summary"] = obs["belief_summary"].squeeze(-2)
+            target, visible = belief_target(
+                self,
+                drone_pos,
+                self.drone.get_velocities(),
+                target_pos,
+                target_vel,
+                self._last_evader_action,
+            )
+            self.info["belief_target"] = target
+            self.info["belief_visible"] = visible
+            self.info["evader_action"] = self._last_evader_action
+
+        output = {
+            "agents": {
+                "observation": obs,
+                "state": state,
+            },
+            "stats": self.stats,
+            "info": self.info,
+        }
+        if self._learned_evader:
+            evader_obs = build_evader_observation(
+                self, drone_pos, target_pos, target_vel, cylinders_pos, self.blocked
+            )
+            output["evader"] = {
+                "observation": evader_obs,
+                "state": evader_obs.clone(),
+            }
+
         # # draw drone trajectory and detection range
         # if self._should_render(0) and self.use_eval:
         #     self._draw_catch()
 
         if self.use_TP_net:
-            return TensorDict(
-                {
-                    "agents": {
-                        "observation": obs,
-                        "state": state,
-                        "TP": TP,
-                    },
-                    "stats": self.stats,
-                    "info": self.info,
-                },
-                self.batch_size,
-            )
-        else:
-            return TensorDict(
-                {
-                    "agents": {
-                        "observation": obs,
-                        "state": state,
-                    },
-                    "stats": self.stats,
-                    "info": self.info,
-                },
-                self.batch_size,
-            )
+            output["agents"]["TP"] = TP
+        return TensorDict(output, self.batch_size)
 
     def _compute_reward_and_done(self):
         drone_pos, _ = self.get_env_poses(self.drone.get_world_poses())
@@ -990,9 +1084,16 @@ class HideAndSeek(IsaacEnv):
         # if capture, current_capture_step = progress_buf
         # else, current_capture_step = max_episode_length
         capture_flag = torch.any(catch_reward, dim=1)
+        invalid = torch.zeros_like(capture_flag)
+        if self._self_play_enabled:
+            cylinders_pos, _ = self.get_env_poses(self.cylinders.get_world_poses())
+            invalid = evader_invalid(
+                self, target_pos, cylinders_pos, self.target.get_velocities()
+            )
+        pursuer_win = capture_flag | invalid
         self.stats["blocked"].add_(torch.all(self.blocked,dim=-1).unsqueeze(-1))
-        self.stats["success"] = torch.logical_or(capture_flag.unsqueeze(1), self.stats["success"]).float()
-        current_capture_step = capture_flag.float() * self.progress_buf + (~capture_flag).float() * self.max_episode_length
+        self.stats["success"] = torch.logical_or(pursuer_win.unsqueeze(1), self.stats["success"]).float()
+        current_capture_step = pursuer_win.float() * self.progress_buf + (~pursuer_win).float() * self.max_episode_length
         self.stats['first_capture_step'] = torch.min(self.stats['first_capture_step'], current_capture_step.unsqueeze(1))
         self.stats['catch_reward'].add_(catch_reward.mean(-1).unsqueeze(-1))
 
@@ -1044,11 +1145,16 @@ class HideAndSeek(IsaacEnv):
             + smoothness_reward
         )
 
-        done  = (
-            (self.progress_buf >= self.max_episode_length).unsqueeze(-1)
-        )
+        timeout = (self.progress_buf >= self.max_episode_length).unsqueeze(-1)
+        done = timeout
+        evader_reward = None
+        if self._self_play_enabled:
+            reward, evader_reward = zero_sum_team_rewards(reward)
+            done = selfplay_done(
+                timeout, capture_flag.unsqueeze(-1), invalid.unsqueeze(-1), self._terminate_on_capture
+            )
 
-        if torch.any(done):
+        if torch.any(done) and not self._self_play_enabled:
             if self.stats["success"].mean() >= 0.98:
                 self.v_prey += 0.05
                 self.v_prey = min(1.3, self.v_prey)
@@ -1096,12 +1202,13 @@ class HideAndSeek(IsaacEnv):
         
         self.stats["return"] += reward.mean(-1).unsqueeze(-1)
         
-        return TensorDict({
-            "agents": {
-                "reward": reward.unsqueeze(-1)
-            },
+        result = {
+            "agents": {"reward": reward.unsqueeze(-1)},
             "done": done,
-        }, self.batch_size)
+        }
+        if evader_reward is not None:
+            result["evader"] = {"reward": evader_reward}
+        return TensorDict(result, self.batch_size)
         
     def _get_dummy_policy_prey(self):
         drone_pos, _ = self.get_env_poses(self.drone.get_world_poses(False))

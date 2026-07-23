@@ -155,3 +155,5 @@ log_files_*
 *.gif
 *.bash
 test*
+!tests/
+!tests/*.py

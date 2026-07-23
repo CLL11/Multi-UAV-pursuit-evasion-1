@@ -22,6 +22,23 @@
 
 
 from .mappo import MAPPOPolicy, TP_net
+from .cvae_belief import (
+    BeliefAugmentedPolicy,
+    BeliefHistory,
+    CVAEBelief,
+    StratifiedBeliefReplay,
+    belief_diagnostics,
+    history_input_dim,
+)
+from .selfplay import (
+    APFImitationPolicy,
+    HistoricalPolicyPool,
+    PayoffTable,
+    RobustAEGArchive,
+    SelfPlayCheckpoint,
+    clone_policy_state,
+    completed_episode_capture_rate,
+)
 from .ppo import *
 # from .test_single import Policy
 # from .mappo_formation import PPOFormation as Policy

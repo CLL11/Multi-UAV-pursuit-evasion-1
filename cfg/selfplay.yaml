@@ -1,0 +1,108 @@
+headless: true
+use_local_usd: true
+
+sim: ${task.sim}
+env: ${task.env}
+
+model_dir: null
+load_history_dir: null
+total_frames: 8_000_000_000
+max_iters: -1
+save_interval: 20
+eval_interval: 20
+seed: 0
+
+viewer:
+  resolution: [960, 720]
+  eye: [-0.005, 0.0, 5.0]
+  lookat: [0.0, 0.0, 1.0]
+
+wandb:
+  group: CVAE-belief-selfplay
+  run_name: CVAE-belief0723
+  entity: chenglong1834-national-university-of-defense-technology
+  project: simuav_06_25
+  mode: online
+  run_id:
+  monitor_gym: true
+  tags: [belief, cvae, self-play, robust-aeg]
+
+evader:
+  policy: mappo
+  action_dim: 3
+  action_clip: 1.0
+  speed: null
+  terminate_on_capture: true
+
+belief:
+  enabled: true
+  model: cvae
+  history_length: 10
+  hidden_dim: 64
+  latent_dim: 16
+  target_dim: 9
+  representation: particles
+  policy_input: true
+  online_updates: true
+  num_particles: 8
+  particle_seed: 723
+  learning_rate: 0.0003
+  weight_decay: 0.00001
+  updates_per_rollout: 4
+  batch_size: 1024
+  replay_capacity_per_stratum: 25000
+  kl_warmup_steps: 10000
+  kl_weight: 1.0
+  free_bits: 0.02
+
+self_play:
+  enabled: true
+  robust_aeg: true
+  bootstrap_rollouts: 200
+  bootstrap_modes: [apf, random, imitation]
+  initial_evader_br_rollouts: 100
+  apf_mixture: 0.2
+  historical_opponent_probability: 0.5
+  pool_size: 20
+  snapshot_interval: 20
+
+robust_aeg:
+  eval_interval: 20
+  historical_references: 3
+  lower: 0.2
+  upper: 0.8
+  local_ratio: 0.7
+  global_ratio: 0.3
+  max_size: 5000
+
+imitation:
+  learning_rate: 0.0003
+  updates_per_apf_rollout: 4
+  batch_size: 4096
+
+defaults:
+  - task: HideAndSeek_envgen
+  - algo@pursuer_algo: mappo
+  - algo@evader_algo: mappo
+  - _self_
+
+task:
+  use_eval: 0
+  use_random_cylinder: 1
+  use_partial_obs: 1
+  drone_detect_radius: 0.6
+  target_detect_radius: 0.6
+  ratio_unif: 0.3
+  R_min: 0.2
+  R_max: 0.8
+
+pursuer_algo:
+  use_TP_net: false
+  critic_input: obs
+  train_every: ${task.env.max_episode_length}
+
+evader_algo:
+  use_TP_net: false
+  critic_input: obs
+  share_actor: true
+  train_every: ${task.env.max_episode_length}

@@ -61,9 +61,6 @@ class MAPPOPolicy(object):
         self.agent_spec = agent_spec
         self.device = device
 
-        print(self.agent_spec.observation_spec)
-        print(self.agent_spec.action_spec)
-
         self.clip_param = cfg.clip_param
         self.ppo_epoch = int(cfg.ppo_epochs)
         self.TP_epoch = int(cfg.TP_epochs)
@@ -83,15 +80,23 @@ class MAPPOPolicy(object):
                 self.agent_spec.reward_spec.shape, device=device
             )
 
-        self.obs_name = ("agents", "observation")
-        self.act_name = ("agents", "action")
-        self.reward_name = ("agents", "reward")
+        # AgentSpec owns the TensorDict paths.  The original implementation
+        # hard-coded the pursuer paths, which prevented a second policy from
+        # controlling the learned evader.
+        self.obs_name = agent_spec.observation_key or ("agents", "observation")
+        self.act_name = agent_spec.action_key or ("agents", "action")
+        self.reward_name = agent_spec.reward_key or ("agents", "reward")
+        self.state_name = agent_spec.state_key or ("agents", "state")
 
+        self.use_TP_net = bool(self.cfg.get("use_TP_net", False)) and TP_net is not None
+        self.TP_net = TP_net if self.use_TP_net else None
         self.make_actor()
         self.make_critic()
-        self.use_TP_net = self.cfg.use_TP_net
-        self.TP_net = TP_net
-        self.TP_optimizer = torch.optim.Adam(self.TP_net.parameters(), lr=0.0001)
+        self.TP_optimizer = (
+            torch.optim.Adam(self.TP_net.parameters(), lr=0.0001)
+            if self.TP_net is not None
+            else None
+        )
         self.TP_criterion = nn.MSELoss()
 
         self.train_in_keys = list(
@@ -104,7 +109,7 @@ class MAPPOPolicy(object):
                     "next",
                     self.act_logps_name,
                     ("reward", self.reward_name),
-                    "state_value",
+                    self.value_name,
                 ]
                 + ["progress", ("collector", "traj_ids")]
             )
@@ -115,6 +120,18 @@ class MAPPOPolicy(object):
     @property
     def act_logps_name(self):
         return f"{self.agent_spec.name}.action_logp"
+
+    @property
+    def value_name(self):
+        return f"{self.agent_spec.name}.state_value"
+
+    @property
+    def advantage_name(self):
+        return f"{self.agent_spec.name}.advantages"
+
+    @property
+    def returns_name(self):
+        return f"{self.agent_spec.name}.returns"
 
     def make_actor(self):
         cfg = self.cfg.actor
@@ -163,8 +180,8 @@ class MAPPOPolicy(object):
 
         assert self.cfg.critic_input in ("state", "obs")
         if self.cfg.critic_input == "state" and self.agent_spec.state_spec is not None:
-            self.critic_in_keys = [("agents", "state")]
-            self.critic_out_keys = ["state_value"]
+            self.critic_in_keys = [self.state_name]
+            self.critic_out_keys = [self.value_name]
             if cfg.get("rnn", None):
                 self.critic_in_keys.extend([
                     f"{self.agent_spec.name}.critic_rnn_state", "is_init"
@@ -181,7 +198,7 @@ class MAPPOPolicy(object):
             self.value_func = self.critic
         else:
             self.critic_in_keys = [self.obs_name]
-            self.critic_out_keys = ["state_value"]
+            self.critic_out_keys = [self.value_name]
             if cfg.get("rnn", None):
                 self.critic_in_keys.extend([
                     f"{self.agent_spec.name}.critic_rnn_state", "is_init"
@@ -269,7 +286,7 @@ class MAPPOPolicy(object):
         }
 
     def update_actor(self, batch: TensorDict) -> Dict[str, Any]:
-        advantages = batch["advantages"]
+        advantages = batch[self.advantage_name]
         actor_input = batch.select(*self.actor_in_keys)
         if "is_init" in actor_input.keys():
             actor_input["is_init"] = expand_right(
@@ -325,9 +342,9 @@ class MAPPOPolicy(object):
 
     def update_critic(self, batch: TensorDict) -> Dict[str, Any]:
         critic_input = batch.select(*self.critic_in_keys)
-        values = self.value_op(critic_input)["state_value"]
-        b_values = batch["state_value"]
-        b_returns = batch["returns"]
+        values = self.value_op(critic_input)[self.value_name]
+        b_values = batch[self.value_name]
+        b_returns = batch[self.returns_name]
         assert values.shape == b_values.shape == b_returns.shape
         value_pred_clipped = b_values + (values - b_values).clamp(
             -self.clip_param, self.clip_param
@@ -370,8 +387,8 @@ class MAPPOPolicy(object):
         if rewards.shape[-1] != 1:
             rewards = rewards.sum(-1, keepdim=True)
 
-        values = tensordict["state_value"]
-        next_value = value_output["state_value"].squeeze(0)
+        values = tensordict[self.value_name]
+        next_value = value_output[self.value_name].squeeze(0)
 
         if hasattr(self, "value_normalizer"):
             values = self.value_normalizer.denormalize(values)
@@ -379,7 +396,7 @@ class MAPPOPolicy(object):
 
         dones = self._get_dones(tensordict)
 
-        tensordict["advantages"], tensordict["returns"] = compute_gae(
+        tensordict[self.advantage_name], tensordict[self.returns_name] = compute_gae(
             rewards,
             dones,
             values,
@@ -388,23 +405,23 @@ class MAPPOPolicy(object):
             lmbda=self.gae_lambda,
         )
 
-        advantages_mean = tensordict["advantages"].mean()
-        advantages_std = tensordict["advantages"].std()
+        advantages_mean = tensordict[self.advantage_name].mean()
+        advantages_std = tensordict[self.advantage_name].std()
         if self.normalize_advantages:
-            tensordict["advantages"] = (tensordict["advantages"] - advantages_mean) / (
+            tensordict[self.advantage_name] = (tensordict[self.advantage_name] - advantages_mean) / (
                 advantages_std + 1e-8
             )
 
         if hasattr(self, "value_normalizer"):
-            self.value_normalizer.update(tensordict["returns"])
-            tensordict["returns"] = self.value_normalizer.normalize(
-                tensordict["returns"]
+            self.value_normalizer.update(tensordict[self.returns_name])
+            tensordict[self.returns_name] = self.value_normalizer.normalize(
+                tensordict[self.returns_name]
             )
 
         train_info = []
         TP_info = []
         
-        if self.use_TP_net:
+        if self.use_TP_net and self.TP_net is not None:
             # expand TP_groundtruth
             TP_groundtruth = tensordict['next']['agents']['TP']['TP_groundtruth']
             # TP_output = tensordict['next']['agents']['TP']['TP_output']
@@ -476,19 +493,40 @@ class MAPPOPolicy(object):
 
     def state_dict(self):
         state_dict = {
-            "TP": self.TP_net.state_dict(),
             "critic": self.critic.state_dict(),
             "actor_params": self.actor_params,
-            "value_normalizer": self.value_normalizer.state_dict()
+            "actor_optimizer": self.actor_opt.state_dict(),
+            "critic_optimizer": self.critic_opt.state_dict(),
+            "n_updates": self.n_updates,
         }
+        if self.TP_net is not None:
+            state_dict["TP"] = self.TP_net.state_dict()
+        if hasattr(self, "value_normalizer"):
+            state_dict["value_normalizer"] = self.value_normalizer.state_dict()
+        if self.TP_optimizer is not None:
+            state_dict["TP_optimizer"] = self.TP_optimizer.state_dict()
+        if hasattr(self, "critic_opt_scheduler"):
+            state_dict["critic_scheduler"] = self.critic_opt_scheduler.state_dict()
         return state_dict
     
     def load_state_dict(self, state_dict):
-        self.TP_net.load_state_dict(state_dict["TP"])
-        self.actor_params = TensorDictParams(state_dict["actor_params"].to_tensordict())
+        if self.TP_net is not None and "TP" in state_dict:
+            self.TP_net.load_state_dict(state_dict["TP"])
+        actor_params = state_dict["actor_params"].to_tensordict().to(self.device)
+        self.actor_params = TensorDictParams(actor_params)
         self.actor_opt = torch.optim.Adam(self.actor_params.parameters(), lr=self.cfg.actor.lr)
         self.critic.load_state_dict(state_dict["critic"])
-        self.value_normalizer.load_state_dict(state_dict["value_normalizer"])
+        if "actor_optimizer" in state_dict:
+            self.actor_opt.load_state_dict(state_dict["actor_optimizer"])
+        if "critic_optimizer" in state_dict:
+            self.critic_opt.load_state_dict(state_dict["critic_optimizer"])
+        if self.TP_optimizer is not None and "TP_optimizer" in state_dict:
+            self.TP_optimizer.load_state_dict(state_dict["TP_optimizer"])
+        if hasattr(self, "critic_opt_scheduler") and "critic_scheduler" in state_dict:
+            self.critic_opt_scheduler.load_state_dict(state_dict["critic_scheduler"])
+        if hasattr(self, "value_normalizer") and "value_normalizer" in state_dict:
+            self.value_normalizer.load_state_dict(state_dict["value_normalizer"])
+        self.n_updates = int(state_dict.get("n_updates", 0))
 
 def make_dataset_naive(
     tensordict: TensorDict, num_minibatches: int = 4, seq_len: int = 1
@@ -658,4 +696,3 @@ class Critic(nn.Module):
         if len(self.output_shape) > 1:
             values = values.unflatten(-1, self.output_shape)
         return values, rnn_state
-

@@ -33,6 +33,7 @@ evader:
   action_clip: 1.0
   speed: null
   terminate_on_capture: true
+  invalid_terminal_reward: ${task.catch_reward_coef}
 
 belief:
   enabled: true
@@ -106,3 +107,8 @@ evader_algo:
   critic_input: obs
   share_actor: true
   train_every: ${task.env.max_episode_length}
+  actor:
+    # Sample and score actions directly on S^2; the environment executes the
+    # same normalized velocity direction without an unmodelled projection.
+    tanh: true
+    spherical: true

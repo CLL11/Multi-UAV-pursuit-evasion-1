@@ -149,6 +149,53 @@ class CVAEBeliefTest(unittest.TestCase):
         torch.testing.assert_close(particles, output[("belief", "particles")])
         self.assertEqual(output[("belief", "history")].shape, (2, 3, 10, 46))
 
+    def test_next_bootstrap_tokens_match_the_frozen_history_interface(self):
+        model = MODULE.CVAEBelief(46, particle_seed=29)
+        wrapper = MODULE.BeliefAugmentedPolicy(
+            model,
+            pursuer_policy=None,
+            num_envs=2,
+            num_agents=3,
+            action_dim=4,
+            device="cpu",
+        )
+        history = torch.randn(2, 4, 3, 10, 46)
+        action = torch.randn(2, 4, 3, 4)
+        next_observation = {
+            "state_self": torch.randn(2, 4, 3, 1, 20),
+            "state_others": torch.randn(2, 4, 3, 2, 3),
+            "cylinders": torch.randn(2, 4, 3, 3, 5),
+            "belief_particles": torch.zeros(2, 4, 3, 8, 18),
+            "belief_summary": torch.zeros(2, 4, 3, 1, 18),
+        }
+        done = torch.zeros(2, 4, 1, dtype=torch.bool)
+        done[1, 3] = True
+        rollout = TensorDict(
+            {
+                "belief": {"history": history.clone()},
+                "agents": {"action": action},
+                "next": {"agents": {"observation": next_observation}, "done": done},
+            },
+            batch_size=[2, 4],
+        )
+        feature = MODULE.local_observation_feature(next_observation, action)
+        expected_history = torch.roll(history, shifts=-1, dims=-2)
+        expected_history[..., -1, :] = feature
+        expected_history[done.squeeze(-1)] = 0.0
+        expected_particles, expected_summary = model.belief_tokens(expected_history)
+
+        wrapper.materialize_next_tokens(rollout)
+
+        torch.testing.assert_close(rollout[("next", "belief", "history")], expected_history)
+        torch.testing.assert_close(
+            rollout[("next", "agents", "observation", "belief_particles")],
+            expected_particles,
+        )
+        torch.testing.assert_close(
+            rollout[("next", "agents", "observation", "belief_summary")],
+            expected_summary,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

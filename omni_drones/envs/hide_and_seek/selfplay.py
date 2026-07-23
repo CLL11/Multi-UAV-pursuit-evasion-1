@@ -24,6 +24,11 @@ def configure_extensions(env, cfg) -> None:
     env._terminate_on_capture = bool(evader_cfg.get("terminate_on_capture", True))
     env._evader_action_dim = int(evader_cfg.get("action_dim", 3))
     env._evader_action_clip = float(evader_cfg.get("action_clip", 1.0))
+    env._invalid_evader_terminal_reward = float(
+        evader_cfg.get(
+            "invalid_terminal_reward", cfg.task.get("catch_reward_coef", 1.0)
+        )
+    )
     env._evader_speed_cfg = evader_cfg.get("speed", None)
     env._rollout_evader_policy = env._evader_policy
     env._defer_aeg_updates = bool(self_play_cfg.get("robust_aeg", False))
@@ -38,6 +43,8 @@ def configure_extensions(env, cfg) -> None:
     env._evader_obs_dim = int(evader_cfg.get("observation_dim", default_evader_obs_dim))
 
     env._belief_enabled = bool(belief_cfg.get("enabled", False))
+    env._belief_policy_input = bool(belief_cfg.get("policy_input", True))
+    env._belief_representation = str(belief_cfg.get("representation", "particles")).lower()
     env._belief_num_particles = int(belief_cfg.get("num_particles", 8))
     env._belief_target_dim = int(belief_cfg.get("target_dim", 9))
     env._belief_token_dim = 2 * env._belief_target_dim
@@ -45,8 +52,20 @@ def configure_extensions(env, cfg) -> None:
     env._use_tp_net_cfg = bool(algo_cfg.get("use_TP_net", False))
     if env._belief_enabled and env._belief_target_dim not in (6, 9):
         raise ValueError("belief_target must contain state (6-D) or state and intent (9-D)")
+    if env._belief_representation not in ("particles", "moments"):
+        raise ValueError("belief.representation must be particles or moments")
     if env._learned_evader and env._evader_action_dim != 3:
         raise ValueError("the learned evader action must be a 3-D velocity direction")
+    if env._invalid_evader_terminal_reward < 0.0:
+        raise ValueError("invalid_terminal_reward must be non-negative")
+
+    # These flags control the *network interface*, not belief supervision.
+    # A no-belief or moments ablation must remove the corresponding entities
+    # from the attention encoder rather than feed learned constant zero tokens.
+    env._belief_uses_summary = env._belief_enabled and env._belief_policy_input
+    env._belief_uses_particles = (
+        env._belief_uses_summary and env._belief_representation == "particles"
+    )
 
 
 def action_to_direction(env, action: torch.Tensor) -> torch.Tensor:
@@ -73,6 +92,25 @@ def zero_sum_team_rewards(open_reward: torch.Tensor) -> Tuple[torch.Tensor, torc
     pursuer_reward = team_reward.expand_as(open_reward)
     evader_reward = -team_reward.unsqueeze(-1)
     return pursuer_reward, evader_reward
+
+
+def apply_invalid_evader_terminal_reward(
+    pursuer_reward: torch.Tensor,
+    invalid: torch.Tensor,
+    terminal_reward: float,
+) -> torch.Tensor:
+    """Give an illegal evader exit a symmetric terminal game payoff.
+
+    The returned team reward is subsequently transformed by
+    :func:`zero_sum_team_rewards`, so every pursuer receives the same positive
+    terminal payoff and the evader receives its exact negative.
+    """
+    if float(terminal_reward) < 0.0:
+        raise ValueError("terminal_reward must be non-negative")
+    invalid = invalid.to(device=pursuer_reward.device, dtype=pursuer_reward.dtype)
+    while invalid.ndim < pursuer_reward.ndim:
+        invalid = invalid.unsqueeze(-1)
+    return pursuer_reward + invalid * float(terminal_reward)
 
 
 def selfplay_done(

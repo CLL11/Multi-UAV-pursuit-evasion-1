@@ -7,15 +7,17 @@ that instantiated `TP_net`.
 
 ## Method path
 
-- A shared GRU encodes 10 local-observation, detection, and previous-action
-  frames per pursuer.
+- A shared GRU encodes 10 local-observation, team-broadcast detection, and
+  previous-action frames per pursuer. The task assumes that a detection is
+  communicated to the full pursuer team.
 - A conditional VAE models the current normalized relative evader position,
   velocity, and action direction. Eight persisted latent samples produce
   particle tokens and a total-uncertainty summary.
 - Privileged belief labels remain under `info`; policy observations contain
   only local fields and generated belief tokens.
 - Pursuer and evader MAPPO policies use separate namespaced values, GAE,
-  optimizers, and value normalizers.
+  optimizers, and value normalizers. The evader samples and scores unit
+  velocity directions directly on the sphere.
 - Bootstrap cycles through APF, random, and learned APF-imitation evaders.
   Training then runs an initial evader best response followed by alternating
   role updates.
@@ -59,13 +61,15 @@ The main method switches can be used directly for controlled ablations:
 # State only, without the three-dimensional intent target
 belief.target_dim=6
 
-# One predictive mean/log-variance token, with particle information removed
+# One predictive mean/log-variance token. Particle entities are removed from
+# the actor/critic specification, rather than set to zero.
 belief.representation=moments
 
 # Capacity-matched deterministic GRU state/intent estimator
 belief.model=deterministic belief.representation=moments
 
-# Same policy architecture without belief information
+# Strict no-belief interface: both belief entity types are removed from the
+# actor/critic specification while the CVAE may stay frozen for diagnostics.
 belief.policy_input=false belief.online_updates=false
 
 # CVAE pursuer trained only against APF (set bootstrap_rollouts >= max_iters)

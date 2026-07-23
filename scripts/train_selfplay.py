@@ -452,6 +452,10 @@ def main(cfg) -> None:
             metrics.update(train_imitation(imitation, imitation_optimizer, data, cfg.imitation))
 
         rollout_td = data.to_tensordict()
+        # The environment provides raw next observations.  Materialize their
+        # fixed belief tokens before the CVAE update so MAPPO bootstraps with
+        # the same frozen observation interface used during collection.
+        joint_policy.materialize_next_tokens(rollout_td)
         add_belief_rollout(replay, rollout_td, source)
         if bool(cfg.belief.online_updates) or rollout < bootstrap_end:
             belief_metrics, counters["belief_update"] = train_belief(

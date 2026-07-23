@@ -308,7 +308,10 @@ class MAPPOPolicy(object):
                 )
 
         log_probs_new = actor_output[self.act_logps_name]
-        if not self.cfg.actor.tanh:
+        bounded_action_distribution = bool(
+            self.cfg.actor.tanh or self.cfg.actor.get("spherical", False)
+        )
+        if not bounded_action_distribution:
             dist_entropy = actor_output[f"{self.agent_spec.name}.action_entropy"]
             assert advantages.shape == log_probs_new.shape == dist_entropy.shape
 
@@ -319,7 +322,7 @@ class MAPPOPolicy(object):
             * advantages
         )
         policy_loss = - torch.mean(torch.min(surr1, surr2) * self.act_dim)
-        if not self.cfg.actor.tanh:
+        if not bounded_action_distribution:
             entropy_loss = - torch.mean(dist_entropy)
         else:
             entropy_loss = - torch.mean(-log_probs_new)
@@ -554,6 +557,7 @@ def make_dataset_naive(
 from .modules.distributions import (
     DiagGaussian,
     MultiCategoricalModule,
+    SphericalTanhNormalModule,
     TanhIndependentNormalModule
 )
 
@@ -572,7 +576,11 @@ def make_ppo_actor(cfg, observation_spec: TensorSpec, action_spec: TensorSpec):
         act_dist = MultiCategoricalModule(encoder.output_shape.numel(), [action_spec.space.n])
     elif isinstance(action_spec, (UnboundedTensorSpec, BoundedTensorSpec)):
         action_dim = action_spec.shape[-1]
-        if cfg.tanh:
+        if cfg.get("spherical", False):
+            act_dist = SphericalTanhNormalModule(
+                encoder.output_shape.numel(), action_dim
+            )
+        elif cfg.tanh:
             act_dist = TanhIndependentNormalModule(encoder.output_shape.numel(), action_dim)
         else:
             act_dist = DiagGaussian(encoder.output_shape.numel(), action_dim, False, 0.01)

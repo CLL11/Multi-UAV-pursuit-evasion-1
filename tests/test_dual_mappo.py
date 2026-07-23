@@ -91,6 +91,59 @@ def make_agent_specs():
 
 
 class DualMAPPOTest(unittest.TestCase):
+    def test_spherical_evader_actions_are_unit_directions_with_finite_likelihoods(self):
+        config = OmegaConf.load(str(ROOT / "cfg/algo/mappo.yaml"))
+        config.use_TP_net = False
+        config.critic_input = "obs"
+        config.actor.tanh = True
+        config.actor.spherical = True
+        _, evader_spec = make_agent_specs()
+        evader = MAPPOPolicy(config, evader_spec, device="cpu", TP_net=None)
+        tensordict = TensorDict(
+            {"evader": {"observation": torch.randn(512, 1, 26)}}, batch_size=[512]
+        )
+        with torch.no_grad():
+            evader(tensordict)
+        action = tensordict[("evader", "action")]
+        log_prob = tensordict["evader.action_logp"]
+        torch.testing.assert_close(
+            action.norm(dim=-1), torch.ones_like(action[..., 0]), atol=1e-5, rtol=1e-5
+        )
+        self.assertLessEqual(action.abs().max().item(), 1.0)
+        self.assertTrue(torch.isfinite(action).all())
+        self.assertTrue(torch.isfinite(log_prob).all())
+
+    def test_spherical_evader_runs_a_ppo_update(self):
+        config = OmegaConf.load(str(ROOT / "cfg/algo/mappo.yaml"))
+        config.use_TP_net = False
+        config.critic_input = "obs"
+        config.num_minibatches = 1
+        config.ppo_epochs = 1
+        config.actor.tanh = True
+        config.actor.spherical = True
+        _, evader_spec = make_agent_specs()
+        evader = MAPPOPolicy(config, evader_spec, device="cpu", TP_net=None)
+        tensordict = TensorDict(
+            {
+                "evader": {"observation": torch.randn(2, 4, 1, 26)},
+                "next": {
+                    "evader": {
+                        "observation": torch.randn(2, 4, 1, 26),
+                        "reward": torch.randn(2, 4, 1, 1),
+                    },
+                    "done": torch.zeros(2, 4, 1, dtype=torch.bool),
+                },
+                "progress": torch.arange(4).expand(2, 4),
+            },
+            batch_size=[2, 4],
+        )
+        tensordict[("next", "done")][:, -1] = True
+        with torch.no_grad():
+            evader(tensordict)
+        metrics = evader.train_op(tensordict)
+        self.assertIn("evader/policy_loss", metrics)
+        self.assertEqual(evader.n_updates, 1)
+
     def test_role_outputs_do_not_overwrite_each_other(self):
         config = OmegaConf.load(str(ROOT / "cfg/algo/mappo.yaml"))
         config.use_TP_net = False

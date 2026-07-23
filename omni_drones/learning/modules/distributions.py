@@ -214,6 +214,84 @@ class TanhNormalWithEntropy(TanhNormal):
         return None
 
 
+class SphericalTanhNormal(D.Distribution):
+    """A two-angle tanh-normal distribution represented as a 3-D unit vector.
+
+    The policy samples azimuth/elevation, maps them to the unit sphere, and
+    evaluates PPO likelihoods on that same sphere.  This avoids the previous
+    mismatch where an unconstrained Cartesian Gaussian was stored for PPO but
+    the environment silently clipped and normalized a different action.
+    """
+
+    arg_constraints = {"loc": constraints.real, "scale": constraints.positive}
+    support = constraints.real_vector
+    has_rsample = True
+
+    def __init__(self, loc: torch.Tensor, scale: torch.Tensor, validate_args=None):
+        if loc.shape[-1] != 2 or scale.shape[-1] != 2:
+            raise ValueError("SphericalTanhNormal expects azimuth/elevation parameters")
+        self.loc = loc
+        self.scale = scale.clamp_min(1e-4)
+        self._base = D.Normal(self.loc, self.scale)
+        super().__init__(
+            batch_shape=loc.shape[:-1], event_shape=torch.Size((3,)), validate_args=validate_args
+        )
+
+    @staticmethod
+    def _raw_to_direction(raw: torch.Tensor) -> torch.Tensor:
+        bounded = torch.tanh(raw)
+        azimuth = math.pi * bounded[..., 0]
+        elevation = 0.5 * math.pi * bounded[..., 1]
+        cos_elevation = torch.cos(elevation)
+        return torch.stack(
+            [
+                cos_elevation * torch.cos(azimuth),
+                cos_elevation * torch.sin(azimuth),
+                torch.sin(elevation),
+            ],
+            dim=-1,
+        )
+
+    def rsample(self, sample_shape: torch.Size = torch.Size()) -> torch.Tensor:
+        return self._raw_to_direction(self._base.rsample(sample_shape))
+
+    def sample(self, sample_shape: torch.Size = torch.Size()) -> torch.Tensor:
+        with torch.no_grad():
+            return self._raw_to_direction(self._base.sample(sample_shape))
+
+    @property
+    def mode(self) -> torch.Tensor:
+        return self._raw_to_direction(self.loc)
+
+    @property
+    def mean(self) -> torch.Tensor:
+        # The normalized location is the deterministic action used at eval time.
+        return self.mode
+
+    def log_prob(self, value: torch.Tensor) -> torch.Tensor:
+        if value.shape[-1] != 3:
+            raise ValueError("SphericalTanhNormal actions must be 3-D directions")
+        eps = torch.finfo(value.dtype).eps
+        direction = value / value.norm(dim=-1, keepdim=True).clamp_min(eps)
+        azimuth_unit = torch.atan2(direction[..., 1], direction[..., 0]) / math.pi
+        elevation = direction[..., 2].clamp(-1.0 + eps, 1.0 - eps).asin()
+        elevation_unit = elevation / (0.5 * math.pi)
+        bounded = torch.stack([azimuth_unit, elevation_unit], dim=-1).clamp(
+            -1.0 + eps, 1.0 - eps
+        )
+        raw = 0.5 * (torch.log1p(bounded) - torch.log1p(-bounded))
+        base_log_prob = self._base.log_prob(raw).sum(dim=-1)
+        tanh_log_det = torch.log1p(-bounded.square()).sum(dim=-1)
+        angle_log_det = math.log(math.pi) + math.log(0.5 * math.pi)
+        surface_log_det = torch.log(torch.cos(elevation).clamp_min(eps))
+        return base_log_prob - tanh_log_det - angle_log_det - surface_log_det
+
+    def entropy(self):
+        # MAPPO's bounded-action branch uses sampled log probabilities as its
+        # entropy proxy; an analytic projected-normal entropy is unavailable.
+        return None
+
+
 class TanhIndependentNormalModule(nn.Module):
     def __init__(
         self,
@@ -252,6 +330,44 @@ class TanhIndependentNormalModule(nn.Module):
             loc = self.operator(tensor)
             scale = self.scale_mapping(self.log_std)# .clamp_min(self.scale_lb)
         return self.dist_cls(loc, scale)
+
+
+class SphericalTanhNormalModule(nn.Module):
+    """Produce a 3-D direction distribution from two angular latent variables."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        scale_mapping: str = "exp",
+        state_dependent_std: bool = False,
+        scale_lb: float = 1e-4,
+    ):
+        super().__init__()
+        if int(output_dim) != 3:
+            raise ValueError("spherical actions require exactly three output dimensions")
+        self.state_dependent_std = bool(state_dependent_std)
+        if self.state_dependent_std:
+            self.operator = nn.Linear(input_dim, 4)
+        else:
+            self.operator = nn.Linear(input_dim, 2)
+            self.log_std = nn.Parameter(torch.zeros(2))
+        if isinstance(scale_mapping, str):
+            self.scale_mapping = _mappings[scale_mapping]
+        elif callable(scale_mapping):
+            self.scale_mapping = scale_mapping
+        else:
+            raise ValueError("scale_mapping must be a string or a callable function")
+        self.scale_lb = float(scale_lb)
+
+    def forward(self, tensor: torch.Tensor) -> SphericalTanhNormal:
+        if self.state_dependent_std:
+            loc, scale = self.operator(tensor).chunk(2, dim=-1)
+            scale = self.scale_mapping(scale).clamp_min(self.scale_lb)
+        else:
+            loc = self.operator(tensor)
+            scale = self.scale_mapping(self.log_std).clamp_min(self.scale_lb)
+        return SphericalTanhNormal(loc, scale)
 
 
 class IndependentBetaModule(nn.Module):
@@ -424,4 +540,3 @@ class TwoHot(D.Distribution):
         target = target.squeeze(-2)
 
         return (target * log_pred).sum(-1)
-

@@ -328,10 +328,17 @@ class StratifiedBeliefReplay:
 def local_observation_feature(observation, previous_action: torch.Tensor) -> torch.Tensor:
     """Flatten only deployable local fields and append detect flag/last action."""
     fields = []
+    feature_prefix = tuple(previous_action.shape[:-1])
     for key in ("state_self", "state_others", "cylinders"):
         if key in observation.keys():
             value = observation[key]
-            fields.append(value.reshape(*value.shape[:2], -1))
+            if tuple(value.shape[: len(feature_prefix)]) != feature_prefix:
+                raise ValueError(
+                    "observation field {} does not match action prefix {}".format(
+                        key, feature_prefix
+                    )
+                )
+            fields.append(value.reshape(*feature_prefix, -1))
     if not fields:
         raise KeyError("no local pursuer observation fields found")
     state_self = observation["state_self"]
@@ -439,6 +446,73 @@ class BeliefAugmentedPolicy:
         )
         self.evader_mode = "mappo"
 
+    def _policy_tokens(
+        self, particles: torch.Tensor, summary: torch.Tensor
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return only the belief entities enabled by the selected ablation."""
+        if not self.policy_input:
+            return None, None
+        if self.representation == "moments":
+            return None, summary
+        return particles, summary
+
+    def _write_policy_tokens(self, observation, state, particles, summary) -> None:
+        """Write tokens that are physically present in the actor/critic interface."""
+        policy_particles, policy_summary = self._policy_tokens(particles, summary)
+        if policy_particles is not None:
+            observation["belief_particles"] = policy_particles
+            if state is not None:
+                state["belief_particles"] = policy_particles.reshape(
+                    *policy_particles.shape[:-3],
+                    policy_particles.shape[-3] * policy_particles.shape[-2],
+                    policy_particles.shape[-1],
+                )
+        if policy_summary is not None:
+            observation["belief_summary"] = policy_summary
+            if state is not None:
+                state["belief_summary"] = policy_summary.squeeze(-2)
+
+    @torch.no_grad()
+    def materialize_next_tokens(self, tensordict) -> None:
+        """Freeze the belief input used to bootstrap PPO at every transition.
+
+        The environment owns the raw next observation and therefore cannot know
+        the policy's history.  Before updating the CVAE, this method derives
+        ``h_{t+1}`` from the stored ``h_t``, observation and executed pursuer
+        action, then writes the matching fixed-particle tokens into ``next``.
+        Thus the final non-terminal GAE bootstrap uses exactly the feature
+        interface on which the policy acted during collection.
+        """
+        history = tensordict.get(("belief", "history"), None)
+        next_observation = tensordict.get(("next", "agents", "observation"), None)
+        action = tensordict.get(("agents", "action"), None)
+        if history is None or next_observation is None or action is None:
+            raise KeyError("rollout lacks belief history, next observation, or pursuer action")
+
+        next_feature = local_observation_feature(next_observation, action)
+        if tuple(next_feature.shape) != tuple(history.shape[:-2]) + (history.shape[-1],):
+            raise ValueError("next belief feature and stored history are incompatible")
+        next_history = torch.roll(history, shifts=-1, dims=-2).clone()
+        next_history[..., -1, :] = next_feature
+
+        done = tensordict.get(("next", "done"), None)
+        if done is not None:
+            done_mask = done.squeeze(-1).bool()
+            if tuple(done_mask.shape) != tuple(next_history.shape[:-3]):
+                raise ValueError("next done mask and stored belief history are incompatible")
+            # Bootstrap values are masked at terminals.  Zeroing terminal
+            # histories makes their stored diagnostics unambiguously non-policy
+            # data and prevents accidental reuse in a future update.
+            next_history[done_mask] = 0.0
+
+        self.belief.eval()
+        particles, summary = self.belief.belief_tokens(next_history)
+        next_state = tensordict.get(("next", "agents", "state"), None)
+        self._write_policy_tokens(next_observation, next_state, particles, summary)
+        tensordict.set(("next", "belief", "history"), next_history)
+        tensordict.set(("next", "belief", "particles"), particles)
+        tensordict.set(("next", "belief", "summary"), summary)
+
     @torch.no_grad()
     def __call__(self, tensordict, deterministic: bool = False):
         is_init = tensordict.get("is_init", None)
@@ -453,22 +527,8 @@ class BeliefAugmentedPolicy:
         history = self.history.append(feature, reset_mask=reset)
         self.belief.eval()
         particles, summary = self.belief.belief_tokens(history)
-        if self.representation == "moments":
-            particles = torch.zeros_like(particles)
-        if not self.policy_input:
-            particles = torch.zeros_like(particles)
-            summary = torch.zeros_like(summary)
-        observation["belief_particles"] = particles
-        observation["belief_summary"] = summary
-
         state = tensordict.get(("agents", "state"), None)
-        if state is not None:
-            state["belief_particles"] = particles.reshape(
-                self.num_envs,
-                self.num_agents * self.belief.num_particles,
-                self.belief.token_dim,
-            )
-            state["belief_summary"] = summary.squeeze(-2)
+        self._write_policy_tokens(observation, state, particles, summary)
 
         # Stored once at collection time. PPO subsequently reuses these exact
         # tokens and never calls the CVAE while computing policy ratios.

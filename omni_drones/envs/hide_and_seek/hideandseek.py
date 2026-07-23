@@ -43,6 +43,7 @@ import collections
 from omni_drones.learning import TP_net
 from .selfplay import (
     action_to_direction,
+    apply_invalid_evader_terminal_reward,
     belief_target,
     build_evader_observation,
     configure_extensions,
@@ -371,15 +372,16 @@ class HideAndSeek(IsaacEnv):
                 "cylinders": UnboundedContinuousTensorSpec((self.obs_max_cylinder, 5)), # pos + radius + height
             }).to(self.device)
 
-        if self._belief_enabled:
+        if self._belief_uses_particles:
             observation_spec["belief_particles"] = UnboundedContinuousTensorSpec(
                 (self._belief_num_particles, self._belief_token_dim)
             ).to(self.device)
-            observation_spec["belief_summary"] = UnboundedContinuousTensorSpec(
-                (1, self._belief_token_dim)
-            ).to(self.device)
             state_spec["belief_particles"] = UnboundedContinuousTensorSpec(
                 (self.drone.n * self._belief_num_particles, self._belief_token_dim)
+            ).to(self.device)
+        if self._belief_uses_summary:
+            observation_spec["belief_summary"] = UnboundedContinuousTensorSpec(
+                (1, self._belief_token_dim)
             ).to(self.device)
             state_spec["belief_summary"] = UnboundedContinuousTensorSpec(
                 (self.drone.n, self._belief_token_dim)
@@ -1001,22 +1003,24 @@ class HideAndSeek(IsaacEnv):
             # Belief experiments keep even a state-based critic on deployable,
             # occlusion-masked inputs.
             state["state_drones"] = obs["state_self"].squeeze(2)
-            obs["belief_particles"] = torch.zeros(
-                self.num_envs,
-                self.num_agents,
-                self._belief_num_particles,
-                self._belief_token_dim,
-                device=self.device,
-            )
-            obs["belief_summary"] = torch.zeros(
-                self.num_envs, self.num_agents, 1, self._belief_token_dim,
-                device=self.device,
-            )
-            state["belief_particles"] = obs["belief_particles"].reshape(
-                self.num_envs, self.num_agents * self._belief_num_particles,
-                self._belief_token_dim,
-            )
-            state["belief_summary"] = obs["belief_summary"].squeeze(-2)
+            if self._belief_uses_particles:
+                obs["belief_particles"] = torch.zeros(
+                    self.num_envs,
+                    self.num_agents,
+                    self._belief_num_particles,
+                    self._belief_token_dim,
+                    device=self.device,
+                )
+                state["belief_particles"] = obs["belief_particles"].reshape(
+                    self.num_envs, self.num_agents * self._belief_num_particles,
+                    self._belief_token_dim,
+                )
+            if self._belief_uses_summary:
+                obs["belief_summary"] = torch.zeros(
+                    self.num_envs, self.num_agents, 1, self._belief_token_dim,
+                    device=self.device,
+                )
+                state["belief_summary"] = obs["belief_summary"].squeeze(-2)
             target, visible = belief_target(
                 self,
                 drone_pos,
@@ -1144,6 +1148,11 @@ class HideAndSeek(IsaacEnv):
             + speed_reward
             + smoothness_reward
         )
+
+        if self._self_play_enabled:
+            reward = apply_invalid_evader_terminal_reward(
+                reward, invalid & (~capture_flag), self._invalid_evader_terminal_reward
+            )
 
         timeout = (self.progress_buf >= self.max_episode_length).unsqueeze(-1)
         done = timeout

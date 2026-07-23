@@ -9,7 +9,7 @@ env: ${task.env}
 model_dir: null
 load_history_dir: null
 
-total_frames: 30000_000_000 #1000_000_000
+total_frames: 8000_000_000 #30000_000_000
 max_iters: -1
 eval_interval: -1
 save_interval: 100
@@ -27,10 +27,10 @@ wandb:
   group: ${oc.select:..task.name}
   run_name: debug
   # run_name: smoothness40_final_evalwall
-  entity: chenjy
-  project: myproject
-  mode: disabled
-  # mode: online # set to 'disabled' when debugging locally, online
+  # entity 必须使用团队名，不能使用个人账户
+  entity: chenglong1834-national-university-of-defense-technology
+  project: simuav_06_25
+  mode: online # set to 'disabled' when debugging locally, online
   run_id: 
   monitor_gym: True
   tags:
